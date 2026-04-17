@@ -2,6 +2,12 @@ name: CI
 
 on: [push, pull_request]
 
+# Cancel superseded runs on the same ref (e.g. new pushes to a PR) to save CI
+# time. Never cancel runs on the default branches so main/master stays intact.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
+
 defaults:
   run:
     shell: bash
@@ -24,15 +30,48 @@ jobs:
         - { name: Static, flags: -DBUILD_SHARED_LIBS=FALSE }
 
     steps:
-    - name: Install Linux Dependencies
-      if: runner.os == 'Linux'
-      run: sudo apt-get update && sudo apt-get install libxrandr-dev libxcursor-dev libxi-dev libudev-dev libflac-dev libvorbis-dev libgl1-mesa-dev libegl1-mesa-dev libfreetype-dev
-
     - name: Checkout
       uses: actions/checkout@v4
 
+    - name: Install Linux Dependencies
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          libxrandr-dev libxcursor-dev libxi-dev libudev-dev \
+          libflac-dev libvorbis-dev \
+          libgl1-mesa-dev libegl1-mesa-dev \
+          libfreetype-dev
+
+    # Cache the SFML sources pulled down by FetchContent so we don't re-clone
+    # the SFML git repo on every run. Keyed on CMakeLists.txt so a tag bump
+    # invalidates the cache automatically.
+    - name: Cache SFML sources
+      uses: actions/cache@v4
+      with:
+        path: |
+          build/_deps/sfml-src
+          build/_deps/sfml-subbuild
+        key: sfml-src-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+        restore-keys: |
+          sfml-src-${{ runner.os }}-
+
+    # sccache works with MSVC on Windows as well as GCC/Clang on Linux/macOS,
+    # so we use the same launcher everywhere to keep the workflow simple.
+    - name: Setup sccache
+      uses: hendrikmuhs/ccache-action@v1.2
+      with:
+        variant: sccache
+        key: ${{ matrix.platform.name }}-${{ matrix.config.name }}
+        max-size: 500M
+
     - name: Configure
-      run: cmake -B build ${{matrix.platform.flags}} ${{matrix.config.flags}}
+      run: >
+        cmake -B build
+        -DCMAKE_C_COMPILER_LAUNCHER=sccache
+        -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+        ${{ matrix.platform.flags }}
+        ${{ matrix.config.flags }}
 
     - name: Build
-      run: cmake --build build --config Release
+      run: cmake --build build --config Release --parallel
